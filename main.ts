@@ -4,14 +4,16 @@
 // trip costs ~26 bps in fee, slippage and impact. Fast systems churn that away.
 // This bot only rides a slow, confirmed trend: it buys a 60-bar Donchian
 // breakout while price sits above its 300-bar EMA, banks half the position at
-// +100 bps, and gets out whole when the trend flips (close under the EMA) or
-// price falls 150 bps under its fill. In the dev window that loses almost
-// nothing when the trend runs the other way, and it never trades in the last
-// 60 bars, where a fresh entry could not earn its costs back.
+// +300 bps, and gets out whole when the trend flips (close under the EMA),
+// price falls 150 bps under its fill, or price retraces 150 bps from the
+// highest close since entry. It never trades in the last 60 bars, where a
+// fresh entry could not earn its costs back.
 //
-// Entry:  close > highest close of the previous 60 bars, and close > EMA-300.
-// Partial: first close >= entry fill x 1.0100 -> sell half the position.
-// Exit:   close < EMA-300, or close < entry fill x 0.9850 -> sell all.
+// Entry:  close > highest close of the previous 60 bars, and close > EMA-300
+//         (no entries in the first 180 bars, while the EMA converges).
+// Partial: first close >= entry fill x 1.0300 -> sell half the position.
+// Exit:   close < EMA-300, close < entry fill x 0.9850, or close more than
+//         150 bps under the highest close since entry -> sell all.
 // Guard:  max_slippage_bps 100 on every order, so a fill gapping more than
 //         1% past the decision close is rejected instead of chased.
 
@@ -26,14 +28,17 @@ const SYMBOL = "CBBTC";
 const LOOKBACK = 60; // Donchian breakout window, in bars
 const EMA_LEN = 300; // slow trend filter, in bars
 const STOP_BPS = 150n; // hard stop under the entry fill, in bps
-const PART_BPS = 100n; // bank half the position at this gain, in bps
+const TRAIL_BPS = 150n; // trailing stop under the highest close since entry, in bps
+const PART_BPS = 300n; // bank half the position at this gain, in bps
 const MAX_SLIP_BPS = 100; // reject fills gapping further than this past close
 const NO_ENTRY_AFTER = 1380; // 1440-bar window: no fresh entries in the last 60
+const WARMUP = 180; // bars before the EMA-300 has converged enough to trust
 const BPS = 10_000n;
 
 const closes: bigint[] = [];
 let ema: bigint | null = null;
 let entryPrice: bigint | null = null;
+let peakClose: bigint | null = null;
 let partialDone = false;
 
 function maxPrevCloses(n: number): bigint {
@@ -51,11 +56,13 @@ const bot = {
       if (fill.symbol !== SYMBOL) continue;
       if (fill.status === "filled" && fill.side === "buy") {
         entryPrice = BigInt(fill.price);
+        peakClose = null;
         partialDone = false;
       } else if (fill.status === "filled" && fill.side === "sell") {
         const held = state.positions.get(SYMBOL)?.qty ?? 0n;
         if (held === 0n) {
           entryPrice = null;
+          peakClose = null;
           partialDone = false;
         } else {
           partialDone = true;
@@ -76,13 +83,14 @@ const bot = {
     const held = state.positions.get(SYMBOL)?.qty ?? 0n;
     if (held === 0n) {
       if (entryPrice !== null) entryPrice = null;
+      if (peakClose !== null) peakClose = null;
       if (partialDone) partialDone = false;
       // Flat: look for a slow confirmed breakout. The EMA-300 filter only
-      // means something once it has actually seen 300 bars, so no entry
-      // before then: backtests showed entries on a half-warmed EMA earn a
+      // means something once it has actually converged, so no entry
+      // before WARMUP bars: backtests showed entries on a half-warmed EMA earn a
       // little more on an up window but give back three times as much when
       // the trend runs the other way.
-      if (closes.length < EMA_LEN + 1) return [];
+      if (closes.length < WARMUP + 1) return [];
       if (state.seq >= NO_ENTRY_AFTER) return [];
       if (ema === null) return [];
       const hi = maxPrevCloses(LOOKBACK);
@@ -101,9 +109,14 @@ const bot = {
 
     // Holding: defend the entry reference if a fill record was ever missed.
     if (entryPrice === null) entryPrice = close;
+    if (peakClose === null || close > peakClose) peakClose = close;
 
-    // Full exit on a trend flip or on the hard stop.
-    if (close < ema! || close * BPS < entryPrice * (BPS - STOP_BPS)) {
+    // Full exit on a trend flip, on the hard stop, or on the trailing stop.
+    if (
+      close < ema! ||
+      close * BPS < entryPrice * (BPS - STOP_BPS) ||
+      close * BPS < peakClose * (BPS - TRAIL_BPS)
+    ) {
       return [
         {
           side: "sell",
